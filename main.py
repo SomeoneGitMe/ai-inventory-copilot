@@ -3,19 +3,25 @@ import sqlite3
 import json
 from dotenv import load_dotenv
 from fastapi import FastAPI
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from openai import OpenAI
 
 # Load environment variables
 load_dotenv()
 
-# THE PIVOT: Pointing the OpenAI library to Groq's ultra-fast API!
+# Point the OpenAI library to Groq's ultra-fast API
 client = OpenAI(
     api_key=os.getenv("GROQ_API_KEY"),
     base_url="https://api.groq.com/openai/v1"
 )
 
 app = FastAPI(title="AI Inventory Copilot")
+
+# Redirect root URL to the interactive API docs
+@app.get("/")
+async def root():
+    return RedirectResponse(url="/docs")
 
 # --- Database Setup ---
 def init_db():
@@ -96,7 +102,7 @@ async def chat_with_inventory(request: UserRequest):
     try:
         # Call Groq (using the OpenAI compatible wrapper)
         response = client.chat.completions.create(
-            model="llama-3.1-8b-instant", # Groq's ultra-fast Llama model
+            model="llama-3.1-8b-instant",
             messages=messages,
             tools=tools,
             tool_choice="auto"
