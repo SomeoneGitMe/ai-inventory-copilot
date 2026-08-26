@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import json
+import time
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.responses import RedirectResponse
@@ -17,6 +18,59 @@ client = OpenAI(
 )
 
 app = FastAPI(title="AI Inventory Copilot")
+
+# --- Dynamic Model Router (Python Version) ---
+model_cache = {"models": [], "last_fetched": 0}
+CACHE_TTL = 3600  # 1 hour in seconds
+
+def get_dynamic_model():
+    now = time.time()
+    
+    # Return cached model if still valid
+    if now - model_cache["last_fetched"] < CACHE_TTL and model_cache["models"]:
+        return select_best_model(model_cache["models"])
+
+    try:
+        # Fetch live models from Groq using the OpenAI SDK
+        models_data = client.models.list()
+        available_models = [m.id for m in models_data.data]
+        
+        model_cache["models"] = available_models
+        model_cache["last_fetched"] = now
+        
+        return select_best_model(available_models)
+    except Exception as e:
+        print(f"Failed to fetch models dynamically: {e}")
+        return "llama-3.1-8b-instant"  # Hard fallback
+
+def select_best_model(models):
+    # Priority 1: Llama 3.3 70b
+    if any("llama-3.3-70b" in m for m in models): return "llama-3.3-70b-versatile"
+    # Priority 2: OpenAI GPT OSS 120b
+    if any("gpt-oss-120b" in m for m in models): return "openai/gpt-oss-120b"
+    # Priority 3: OpenAI GPT OSS 20b
+    if any("gpt-oss-20b" in m for m in models): return "openai/gpt-oss-20b"
+    # Priority 4: Llama 3.1 8b Instant
+    if any("llama-3.1-8b-instant" in m for m in models): return "llama-3.1-8b-instant"
+    # Absolute default
+    return "llama-3.1-8b-instant"
+
+def call_groq(messages, tools=None, tool_choice=None):
+    """Wrapper to handle dynamic model routing and rate-limit fallbacks."""
+    model_id = get_dynamic_model()
+    kwargs = {"model": model_id, "messages": messages}
+    if tools: kwargs["tools"] = tools
+    if tool_choice: kwargs["tool_choice"] = tool_choice
+    
+    try:
+        return client.chat.completions.create(**kwargs)
+    except Exception as primary_error:
+        print(f"Primary model {model_id} failed: {primary_error}")
+        print("Falling back to openai/gpt-oss-20b to bypass rate limits...")
+        
+        # Fallback to the 20b model which has different rate limits
+        kwargs["model"] = "openai/gpt-oss-20b"
+        return client.chat.completions.create(**kwargs)
 
 # Redirect root URL to the interactive API docs
 @app.get("/")
@@ -100,9 +154,8 @@ async def chat_with_inventory(request: UserRequest):
     ]
     
     try:
-        # Call Groq (using the OpenAI compatible wrapper)
-        response = client.chat.completions.create(
-            model="llama-3.1-8b-instant",
+        # Call Groq using our dynamic router wrapper
+        response = call_groq(
             messages=messages,
             tools=tools,
             tool_choice="auto"
@@ -127,15 +180,12 @@ async def chat_with_inventory(request: UserRequest):
                     "content": str(function_response)
                 })
             
-            second_response = client.chat.completions.create(
-                model="llama-3.1-8b-instant",
-                messages=messages
-            )
+            # Second call to Groq to summarize the tool results
+            second_response = call_groq(messages=messages)
             return {"reply": second_response.choices[0].message.content}
         
         return {"reply": response_message.content}
 
-    # THE PRO MOVE: Catch the API error and return a clean message instead of crashing
     except Exception as e:
         print(f"API Error: {e}")
         return {"reply": "The AI service is currently rate-limited or unavailable. Please try again in a few minutes."}
